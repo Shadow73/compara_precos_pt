@@ -25,10 +25,8 @@ import path from 'path';
 import { searchContinente } from './adapters/continente.js';
 import { searchPingoDoce } from './adapters/pingoDoce.js'; // nome real do ficheiro (Linux é case-sensitive)
 import { searchAuchan } from './adapters/auchan.js';
+import { searchIntermarche } from './adapters/intermarche.js'; // HTTP puro, sem Playwright (ver adapters/intermarche.js)
 import { searchLidl } from './adapters/lidl.js';
-// Intermarché retirado da comparação (DataDome bloqueia IPs de datacenter;
-// só viável em localhost com cookie + stealth). O ficheiro do adapter fica
-// no projeto para uso local.
 import { searchDemo } from './adapters/demo.js';
 import { closeBrowser } from './browser.js';
 
@@ -52,11 +50,16 @@ const DISK_CACHE_PATH =
 const DISK_MAX_ENTRIES = 500;
 const DISK_MAX_AGE_MS = 24 * 60 * 60 * 1000; // no disco, descarta entradas com mais de 24h
 
+// Intermarché (nov/2026): pesquisa SSR em /search/<termo>, extração HTTP puro
+// — SEM Playwright, à imagem do Lidl. A borda do site recusa IPs de datacenter
+// (502); de IP residencial funciona (detalhes em adapters/intermarche.js).
+
 const adapters = [
   { name: 'Continente', fn: searchContinente, browser: true },
   { name: 'Pingo Doce', fn: searchPingoDoce },
   { name: 'Auchan', fn: searchAuchan },
   { name: 'Lidl', fn: searchLidl }, // HTTP puro — sem browser (ver adapters/lidl.js)
+  { name: 'Intermarché', fn: searchIntermarche }, // HTTP puro — sem browser (ver adapters/intermarche.js)
 ].map((a) => ({
   ...a,
   // Browser precisa de muito mais tempo que HTTP; 45s (em vez dos 120s

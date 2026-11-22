@@ -5,13 +5,13 @@
 // estado de consentimento ficam guardados entre execuções. Isto é essencial
 // para sites com anti-bot:
 //   - Continente (Cookiebot): o banner de cookies deixa de aparecer
-//   - Intermarché (DataDome/captcha): após resolver o captcha UMA vez em
-//     modo visível, o cookie fica guardado e as pesquisas seguintes passam
+//
+// Nota: Lidl e Intermarché NÃO usam este helper — são adapters HTTP puro
+// (ver adapters/lidl.js e adapters/intermarche.js).
 //
 // Opções de ambiente:
-//   BROWSER_HEADED=true — corre o Chromium com janela visível (use uma vez
-//                         para resolver o captcha do Intermarché; depois
-//                         pode voltar a headless)
+//   BROWSER_HEADED=true — corre o Chromium com janela visível (útil para
+//                         depurar bloqueios anti-bot)
 //
 // Diagnóstico: passe debugName a fetchRendered — grava screenshot + HTML
 // em debug/<nome>-<timestamp>.{png,html} QUANDO ALGO FALHA. Para gravar
@@ -23,8 +23,49 @@ import path from 'path';
 
 let context = null; // BrowserContext persistente (BrowserContext direto)
 
-const USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+// FINGERPRINT CONSISTENTE (crítico contra o Cloudflare, nov/2026): o Chromium
+// headless envia por defeito sec-ch-ua: "HeadlessChrome"/v=<real> e
+// platform: "Linux", mas o UA era forçado a "Chrome/124 … Windows" — três
+// contradições que qualquer anti-bot apanha (foi o que passou a valer 403 no
+// Continente). A versão descobre-se a partir do Chromium instalado e o UA,
+// os client hints e o JS (navigator.userAgentData/platform) ficam TODOS
+// alinhados com ela. BROWSER_UA_VERSION permite fixar (ex.: "143").
+let uaConfig = null;
+
+async function buildUaConfig() {
+  if (uaConfig) return uaConfig;
+  const chromium = await loadChromium();
+  // Lança só para perguntar a versão (fecha já — o perfil fica intacto)
+  const probe = await chromium.launch({ headless: true });
+  const version = probe.version();
+  await probe.close();
+  const major = process.env.BROWSER_UA_VERSION || version.split('.')[0];
+
+  const ua = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  uaConfig = {
+    userAgent: ua,
+    extraHTTPHeaders: {
+      'sec-ch-ua': `"Chromium";v="${major}", "Google Chrome";v="${major}", "Not-A.Brand";v="24"`,
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Windows"',
+    },
+    initScript: `
+      try {
+        const v = ${JSON.stringify(major)};
+        const brands = [
+          { brand: 'Chromium', version: v },
+          { brand: 'Google Chrome', version: v },
+          { brand: 'Not-A.Brand', version: '24' },
+        ];
+        Object.defineProperty(navigator, 'userAgentData', {
+          get: () => ({ brands, mobile: false, platform: 'Windows' }),
+        });
+        Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
+      } catch (e) {}
+    `,
+  };
+  return uaConfig;
+}
 
 // Botões comuns de aceitação de cookies (OneTrust, Didomi, Cookiebot, etc.)
 const COOKIE_ACCEPTORS = [
@@ -41,13 +82,16 @@ const DEBUG_DIR = path.resolve(process.cwd(), 'debug');
 const PROFILE_DIR = path.resolve(process.cwd(), 'browser-profile');
 const ALWAYS_SAVE_DEBUG = process.env.DEBUG_ARTIFACTS === 'true';
 
-// Páginas de desafio anti-bot (Cloudflare, DataDome, PerimeterX…)
-const CHALLENGE_RE =
-  /just a moment|checking your browser|verify you are human|attention required|cloudflare|temporariamente restrito|captcha-delivery|datadome/i;
+// Cookies de anti-bot/Cloudflare: o cf_clearance é ligado AO IP do cliente —
+// num host na cloud (Render, etc.) o IP muda a cada deploy e o cookie antigo
+// passa a ser recusado com 403. Estes nomes são limpos quando isso acontece
+// (ver clearChallengeCookies + fetchRendered).
+const CF_COOKIE_NAMES_RE = /^(cf_clearance|__cf_bm|_cfuvid|__cfruid)$/;
 
 // Carrega o Chromium — stealth (playwright-extra) SÓ quando USE_STEALTH=true
-// (desenvolvimento local, ex.: Intermarché). Em produção usa-se o playwright
-// simples, garantindo correspondência com a imagem Docker e o browser embutido.
+// (desenvolvimento local, contra anti-bots agressivos). Em produção usa-se o
+// playwright simples, garantindo correspondência com a imagem Docker e o
+// browser embutido.
 let chromiumPromise = null;
 function loadChromium() {
   if (!chromiumPromise) {
@@ -74,10 +118,12 @@ export async function getContext() {
   if (context) return context;
 
   const chromium = await loadChromium();
+  const ua = await buildUaConfig();
   const launchOptions = {
     headless: process.env.BROWSER_HEADED === 'true' ? false : true,
     args: ['--disable-blink-features=AutomationControlled'],
-    userAgent: USER_AGENT,
+    userAgent: ua.userAgent,
+    extraHTTPHeaders: ua.extraHTTPHeaders,
     locale: 'pt-PT',
     timezoneId: 'Europe/Lisbon',
     viewport: { width: 1366, height: 900 },
@@ -86,10 +132,18 @@ export async function getContext() {
   try {
     context = await chromium.launchPersistentContext(PROFILE_DIR, launchOptions);
   } catch (err) {
-    // "A abrir numa sessão existente do navegador" — ficou um SingletonLock
-    // de uma sessão anterior mal terminada (ex.: servidor morto à força).
-    // Removemos os ficheiros de trinco e tentamos mais uma vez.
-    console.warn('[browser] lançamento falhou, a limpar trinco do perfil e a repetir...');
+    // Só o trinco de perfil (sessão anterior mal terminada) se resolve
+    // limpando ficheiros: "ProcessSingleton", SingletonLock, perfil em uso.
+    const isProfileLock = /singleton|profile.{0,40}(in use|being used|locked)|address already in use/i.test(
+      err.message ?? '',
+    );
+    if (!isProfileLock) {
+      // Executável em falta, dependências do sistema, disco cheio… — reportar
+      // o erro REAL. A mensagem antiga ("perfil bloqueado") mascarava tudo e
+      // tornava estes casos impossíveis de diagnosticar.
+      throw new Error(`Falha ao lançar o browser: ${err.message}`);
+    }
+    console.warn('[browser] perfil em uso, a limpar trinco e a repetir...');
     try {
       for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
         await rm(path.join(PROFILE_DIR, f), { force: true });
@@ -103,6 +157,11 @@ export async function getContext() {
       );
     }
   }
+
+  // Fingerprint ao nível de JS (navigator.userAgentData / navigator.platform):
+  // alinhado com o UA/headers enviados — sem isto, o HeadlessChrome real
+  // entrega "HeadlessChrome;v=143 … platform: Linux" a qualquer script anti-bot.
+  await context.addInitScript(ua.initScript).catch(() => {});
 
   context.on('close', () => {
     context = null;
@@ -145,55 +204,160 @@ export async function fetchRendered(
       }
       throw err;
     }
-    if (!res?.ok()) {
-      const err = new Error(`HTTP ${res?.status() ?? 'sem resposta'}`);
-      if (debugName) {
-        const dbg = await saveDebugArtifacts(page, debugName, err.message);
-        if (dbg) err.message += ` | diagnóstico: ${dbg}`;
+    // ── Bloqueios e desafios anti-bot (Cloudflare/DataDome "Just a moment…") ──
+    // 'ok' | 'challenge' (auto-resolve em segundos) | 'blocked' (recusa seca,
+    // esperar/repetir não serve de nada)
+    const classify = () =>
+      page
+        .evaluate(() => {
+          const t = (document.body?.innerText ?? '').trim();
+          if (t.length >= 600) return 'ok';
+          if (/you have been blocked|you are unable to access|attention required|access denied|banned/i.test(t)) {
+            return 'blocked';
+          }
+          if (
+            /just a moment|checking your browser|checking if the site connection|verify you are human|enable javascript and cookies|temporariamente restrito|captcha-delivery|datadome|cloudflare/i.test(t)
+          ) {
+            return 'challenge';
+          }
+          return 'ok';
+        })
+        .catch(() => 'ok'); // contexto destruído = página a navegar ≠ desafio
+    const isChallenge = async () => (await classify()) === 'challenge';
+
+    // Desafios JS resolvem-se sozinhos em segundos (e navegam para a página
+    // real) — o goto devolve a resposta do DESAFIO (403/503), pelo que o
+    // estado final se avalia pelo conteúdo da página, não pelo status inicial.
+    const waitAutoSolve = async (maxMs) => {
+      const stepMs = 2000;
+      let waited = 0;
+      let reloaded = false;
+      while (waited < maxMs) {
+        if (!(await isChallenge())) return true;
+        if (!reloaded && waited >= maxMs / 2) {
+          reloaded = true;
+          await page.reload({ waitUntil, timeout: 15000 }).catch(() => {});
+        }
+        await page.waitForTimeout(stepMs);
+        waited += stepMs;
       }
-      throw err;
+      return !(await isChallenge());
+    };
+
+    const status = res?.status() ?? 0;
+    const headed = process.env.BROWSER_HEADED === 'true';
+    const maxMs = challengeTimeoutMs ?? (headed ? 150000 : 20000);
+    const kind = await classify();
+    const softBlock = status === 403 || status === 429 || status === 503;
+
+    if (!res?.ok()) {
+      // 404/500/… não são desafios — erro direto.
+      if (!softBlock) {
+        throw new Error(`HTTP ${status || 'sem resposta'}`);
+      }
+
+      if (kind === 'blocked') {
+        // "Sorry, you have been blocked" — recusa seca. Repetir/limpar cookies
+        // não muda nada: falhar já com a mensagem certa.
+        const err = new Error(
+          `HTTP ${status} — IP bloqueado pelo site (anti-bot). Não é um desafio ` +
+          `auto-resolvível: o IP deste servidor está recusado. Se o backend correr ` +
+          `num host partilhado da cloud (Render, etc.), reiniciar o serviço atribui ` +
+          `um novo IP; senão, tente de outra rede.`,
+        );
+        if (debugName) {
+          const dbg = await saveDebugArtifacts(page, debugName, err.message);
+          if (dbg) err.message += ` | diagnóstico: ${dbg}`;
+        }
+        throw err;
+      }
+
+      if (kind !== 'challenge') {
+        // 403 seco, sem página de desafio: o site recusou sem propor o desafio.
+        // Pode ser o cookie cf_clearance de um IP antigo — vale tentar limpar
+        // e repetir UMA vez antes de desistir.
+        const cleared = await clearChallengeCookies(ctx);
+        if (cleared > 0) {
+          console.log(`[browser] ${cleared} cookie(s) anti-bot limpos — a repetir ${url}`);
+          try {
+            res = await page.goto(url, { waitUntil, timeout });
+          } catch {
+            // mantém a resposta original
+          }
+        }
+        if (!res?.ok()) {
+          const err = new Error(
+            `HTTP ${res?.status() ?? status} — bloqueio direto (sem desafio): este IP ` +
+              `está recusado pelo site.`,
+          );
+          if (debugName) {
+            const dbg = await saveDebugArtifacts(page, debugName, err.message);
+            if (dbg) err.message += ` | diagnóstico: ${dbg}`;
+          }
+          throw err;
+        }
+      }
+
+      if (headed) {
+        console.log(
+          `[browser] Anti-bot detectado em ${url} — se aparecer um CAPTCHA, ` +
+          `resolva-o na janela do browser (a aguardar até ${maxMs / 1000}s)...`,
+        );
+      }
+      // 1.ª espera CURTA: desafios normais auto-resolvem em segundos.
+      let solved = await waitAutoSolve(Math.min(maxMs, 8000));
+
+      // O Cloudflare liga o cookie cf_clearance AO IP do cliente — num host na
+      // cloud (Render, etc.) o IP muda a cada deploy e o cookie antigo passa a
+      // ser recusado com 403 (é o que quebra o acesso "de repente"). Limpar os
+      // cookies anti-bot e repetir força um desafio fresco, que o Chromium
+      // resolve sozinho, re-emitiindo o cookie para o IP atual. Repetimos a
+      // navegação mesmo sem cookies para limpar: 403 transitórios existem.
+      if (!solved) {
+        const cleared = await clearChallengeCookies(ctx);
+        if (cleared > 0) {
+          console.log(`[browser] ${cleared} cookie(s) anti-bot limpos — a repetir ${url}`);
+        }
+        try {
+          res = await page.goto(url, { waitUntil, timeout });
+          if (res?.ok()) solved = true;
+          else if ((await classify()) === 'challenge') solved = await waitAutoSolve(20000);
+          // senão: bloqueio seco de novo — mantém solved=false
+        } catch {
+          // mantém o diagnóstico do primeiro bloqueio
+        }
+      }
+
+      if (!solved && (!res?.ok() || (await classify()) !== 'ok')) {
+        const err = new Error(
+          `HTTP ${res?.status() ?? status} — o site bloqueou o acesso (anti-bot/Cloudflare). ` +
+          `O desafio não auto-resolveu; limpámos os cookies do perfil e repetimos, sem sucesso. ` +
+          `Se o backend correr num host partilhado da cloud (ex.: Render), o IP pode estar ` +
+          `recusado — reiniciar o serviço (novo IP) ou corra local/de outra rede.`,
+        );
+        if (debugName) {
+          const dbg = await saveDebugArtifacts(page, debugName, err.message);
+          if (dbg) err.message += ` | diagnóstico: ${dbg}`;
+        }
+        throw err;
+      }
+    } else if (kind === 'challenge') {
+      // 200 com página de desafio (raro): só esperar resolver
+      if (headed) {
+        console.log(`[browser] Desafio anti-bot em ${url} — a aguardar até ${maxMs / 1000}s...`);
+      }
+      const solved = await waitAutoSolve(maxMs);
+      if (!solved) {
+        const err = new Error('Página de desafio anti-bot não resolveu (timeout).');
+        if (debugName) {
+          const dbg = await saveDebugArtifacts(page, debugName, err.message);
+          if (dbg) err.message += ` | diagnóstico: ${dbg}`;
+        }
+        throw err;
+      }
     }
 
     if (acceptCookies) await acceptCookiesBanner(page);
-
-    // ── Espera por desafios anti-bot (Cloudflare/DataDome "Just a moment…") ──
-    const isChallenge = () =>
-      page.evaluate(() => {
-        const t = (document.body?.innerText ?? '').trim();
-        return t.length < 600 && /just a moment|checking your browser|verify you are human|attention required|cloudflare|temporariamente restrito|captcha-delivery|datadome/i.test(t);
-      });
-
-    try {
-      if (await isChallenge()) {
-        const headed = process.env.BROWSER_HEADED === 'true';
-        // Em modo visível, dá tempo de resolver o CAPTCHA manualmente
-        // (DataDome/Cloudflare às vezes exige intervenção humana).
-        const maxMs = challengeTimeoutMs ?? (headed ? 150000 : 20000);
-        const stepMs = 2000;
-        let waited = 0;
-        let reloaded = false;
-        while (await isChallenge()) {
-          if (headed && waited === 0) {
-            console.log(
-              `[browser] Anti-bot detectado em ${url} — se aparecer um CAPTCHA, ` +
-              `resolva-o na janela do browser (a aguardar até ${maxMs / 1000}s)...`,
-            );
-          }
-          await page.waitForTimeout(stepMs);
-          waited += stepMs;
-          if (!reloaded && waited >= maxMs / 2) {
-            reloaded = true;
-            await page.reload({ waitUntil }).catch(() => {});
-          }
-          if (waited >= maxMs) break;
-        }
-        if (headed && waited > 0) {
-          console.log('[browser] Desafio anti-bot resolvido (ou tempo esgotado).');
-        }
-      }
-    } catch {
-      // se a avaliação falhar, prossegue na mesma
-    }
 
     if (waitSelector) {
       try {
@@ -262,10 +426,27 @@ async function acceptCookiesBanner(page) {
 
 
 /**
- * Injeta cookies no contexto persistente (ex.: o cookie "datadome" copiado
- * de um browser real, para ultrapassar o anti-bot do Intermarché).
+ * Limpa cookies de anti-bot/Cloudflare do perfil persistente. Usado quando o
+ * site responde 403/429/503: cookies cf_clearance gravados para um IP antigo
+ * (ex.: antes de um redeploy no Render) fazem o Cloudflare recusar o novo IP.
+ */
+async function clearChallengeCookies(ctx) {
+  try {
+    const cookies = await ctx.cookies();
+    const bad = cookies.filter((c) => CF_COOKIE_NAMES_RE.test(c.name));
+    if (bad.length === 0) return 0;
+    await ctx.clearCookies({ name: CF_COOKIE_NAMES_RE });
+    return bad.length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Injeta cookies no contexto persistente (ex.: um cookie de consentimento ou
+ * anti-bot copiado de um browser real).
  * `cookies`: [{ name, value, domain }] — domain com ponto inicial cobre
- * todos os subdomínios (ex.: ".intermarche.pt").
+ * todos os subdomínios (ex.: ".exemplo.pt").
  */
 export async function injectCookies(cookies) {
   if (!cookies?.length) return;

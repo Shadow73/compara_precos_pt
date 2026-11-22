@@ -37,7 +37,6 @@ export default function App() {
         <p className="subtitle">
           Compare preços de produtos alimentares entre supermercados portugueses
         </p>
-        <p className="rj">By RJCod3</p>
       </header>
 
       <nav className="tabs">
