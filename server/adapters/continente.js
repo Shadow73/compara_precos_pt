@@ -1,8 +1,12 @@
 // Adapter: Continente (continente.pt) — com duas estratégias
 //
-// 1) HTTP — fetch simples + cheerio. Rápido, mas o Continente serve a
-//    pesquisa como SPA, pelo que o HTML bruto raramente tem produtos.
+// 1) HTTP — fetch simples + cheerio. A pesquisa é SERVER-SIDE RENDERED:
+//    o HTML bruto (±2,7 MB) vem com os tiles todos embutidos — é o caminho
+//    por defeito e o único necessário com os headers completos abaixo.
 // 2) BROWSER — Playwright com perfil persistente (server/browser.js).
+//    OPCIONAL (o playwright já não é dependência): só para quando o
+//    Cloudflare serve a variante vazia a um IP marcado.
+//    Instalar: npm i playwright && npx playwright install chromium
 //
 // ESTRUTURA REAL (confirmada com debug/ em out/2026):
 //   <div class="product-tile ..." data-product-tile-impression="{"name":…,
@@ -17,7 +21,7 @@
 import * as cheerio from 'cheerio';
 import { mkdir, writeFile } from 'fs/promises';
 import path from 'path';
-import { fetchRendered } from '../browser.js';
+import { fetchRendered, isBrowserAvailable } from '../browser.js';
 
 const BASE = 'https://www.continente.pt';
 const SEARCH_URL = (q) => `${BASE}/pesquisa/?q=${encodeURIComponent(q)}`;
@@ -42,16 +46,19 @@ const HEADERS = {
 const MAX_RESULTS = 30;
 const strategy = process.env.CONTINENTE_STRATEGY ?? 'auto';
 
-// O HTML da pesquisa é uma SPA: o HTTP simples quase nunca devolve produtos.
-// Depois de 3 tentativas seguidas sem sucesso, o modo "auto" passa a ir
-// diretamente ao browser — poupa o custo do fetch+parse em cada pesquisa.
+// O HTTP é o caminho principal (a pesquisa é SSR). Quando o Cloudflare serve
+// a variante vazia, o modo "auto" COM playwright instalado passa a ir
+// diretamente ao browser após 3 falhas seguidas — poupa o fetch+parse em
+// cada pesquisa. SEM playwright (por defeito), o HTTP é sempre tentado.
 // (Reinicia com o processo; se o HTTP voltar a funcionar, a conta zera.)
 let httpMissStreak = 0;
 const HTTP_SKIP_AFTER_MISSES = 3;
 
 export async function searchContinente(query) {
+  const hasBrowser = (await isBrowserAvailable()) && strategy !== 'http';
   const useHttp =
-    strategy === 'http' || (strategy === 'auto' && httpMissStreak < HTTP_SKIP_AFTER_MISSES);
+    strategy === 'http' ||
+    (strategy === 'auto' && (!hasBrowser || httpMissStreak < HTTP_SKIP_AFTER_MISSES));
 
   let httpResult = null;
   if (useHttp) {
@@ -60,10 +67,18 @@ export async function searchContinente(query) {
       httpMissStreak = 0; // o HTTP funcionou — volta a ser o caminho rápido
       return httpResult.offers.slice(0, MAX_RESULTS);
     }
+    if (!httpResult.error) {
+      // página de resultados genuína sem tiles: "sem resultados" é uma
+      // resposta válida (0 ofertas), não uma falha
+      httpMissStreak = 0;
+      return [];
+    }
     httpMissStreak++;
   }
 
-  if (strategy === 'http') {
+  if (strategy === 'http' || (strategy === 'auto' && !hasBrowser)) {
+    // 'http' explícito ou 'auto' sem playwright instalado: modo HTTP puro,
+    // sem fallback — reporta o erro HTTP real (o retry já correu em tryHttp)
     throw httpResult?.error ?? new Error('HTTP sem resultados');
   }
 
@@ -80,21 +95,36 @@ export async function searchContinente(query) {
 // ─── Estratégia HTTP ────────────────────────────────────────────────────────
 
 async function tryHttp(query) {
-  try {
-    const res = await fetch(SEARCH_URL(query), {
-      headers: HEADERS,
-      // Sem isto, uma ligação pendurada bloqueia até ao timeout do adapter
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) return { offers: [], error: new Error(`HTTP ${res.status}`) };
-    const offers = parseOffers(await res.text());
-    return {
-      offers,
-      error: offers.length === 0 ? new Error('HTML sem produtos (SPA — usar browser)') : null,
-    };
-  } catch (err) {
-    return { offers: [], error: err };
+  // A pesquisa é SSR: 200 com tiles embutidos é o normal. Quando o Cloudflare
+  // resolve servir a variante vazia (IP marcado), costuma alternar — uma 2.ª
+  // tentativa logo a seguir traz os produtos na maioria dos casos.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 1200));
+    try {
+      const res = await fetch(SEARCH_URL(query), {
+        headers: HEADERS,
+        // Sem isto, uma ligação pendurada bloqueia até ao timeout do adapter
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return { offers: [], error: new Error(`HTTP ${res.status}`) };
+      const html = await res.text();
+      const offers = parseOffers(html);
+      if (offers.length > 0) return { offers, error: null };
+      // 0 tiles mas com página de resultados genuína (o título é
+      // "Resultados para …"): pesquisa sem correspondência — resposta VÁLIDA
+      // com 0 ofertas, não um bloqueio. Páginas de desafio não têm este título.
+      if (/<title>[^<]*Resultados para/i.test(html)) return { offers: [], error: null };
+    } catch (err) {
+      return { offers: [], error: err };
+    }
   }
+  return {
+    offers: [],
+    error: new Error(
+      'HTML sem produtos (Cloudflare serviu a variante vazia — IP possivelmente marcado; ' +
+        'fallback opcional: npm i playwright)',
+    ),
+  };
 }
 
 // ─── Estratégia Browser (Playwright) ───────────────────────────────────────

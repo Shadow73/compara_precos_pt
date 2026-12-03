@@ -25,10 +25,10 @@ import path from 'path';
 import { searchContinente } from './adapters/continente.js';
 import { searchPingoDoce } from './adapters/pingoDoce.js'; // nome real do ficheiro (Linux é case-sensitive)
 import { searchAuchan } from './adapters/auchan.js';
-import { searchIntermarche } from './adapters/intermarche.js'; // HTTP puro, sem Playwright (ver adapters/intermarche.js)
+//import { searchIntermarche } from './adapters/intermarche.js'; // HTTP puro, sem Playwright (ver adapters/intermarche.js)
 import { searchLidl } from './adapters/lidl.js';
 import { searchDemo } from './adapters/demo.js';
-import { closeBrowser } from './browser.js';
+import { closeBrowser, ensureBrowserInstalled } from './browser.js';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -55,11 +55,14 @@ const DISK_MAX_AGE_MS = 24 * 60 * 60 * 1000; // no disco, descarta entradas com 
 // (502); de IP residencial funciona (detalhes em adapters/intermarche.js).
 
 const adapters = [
+  // Continente: HTTP puro por defeito (a pesquisa é SSR); o browser é um
+  // fallback OPCIONAL que só existe se o playwright estiver instalado —
+  // os 45s/limiter abaixo só entram em ação nesse caso.
   { name: 'Continente', fn: searchContinente, browser: true },
   { name: 'Pingo Doce', fn: searchPingoDoce },
   { name: 'Auchan', fn: searchAuchan },
   { name: 'Lidl', fn: searchLidl }, // HTTP puro — sem browser (ver adapters/lidl.js)
-  { name: 'Intermarché', fn: searchIntermarche }, // HTTP puro — sem browser (ver adapters/intermarche.js)
+  //{ name: 'Intermarché', fn: searchIntermarche }, // HTTP puro — sem browser (ver adapters/intermarche.js)
 ].map((a) => ({
   ...a,
   // Browser precisa de muito mais tempo que HTTP; 45s (em vez dos 120s
@@ -430,6 +433,11 @@ function withTimeout(promise, ms, message) {
 }
 
 await loadDiskCache();
+
+// Pré-instala o Chromium em background (no-op se já estiver instalado): assim
+// o download de ±170 MB começa no arranque e não atrasa a 1.ª pesquisa que
+// precise do browser. A getContext() espera pela mesma promessa — sem corridas.
+ensureBrowserInstalled().catch(() => {});
 
 app.listen(PORT, () => {
   console.log(`API em http://localhost:${PORT} (/api/search e /api/basket)`);

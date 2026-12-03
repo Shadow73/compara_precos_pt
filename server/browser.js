@@ -1,6 +1,14 @@
 // Helper partilhado: instância única de browser Playwright (Chromium headless)
 // reutilizada entre pesquisas.
 //
+// OPCIONAL desde nov/2026: a pesquisa do Continente é server-side rendered e
+// TODOS os adapters correm por HTTP puro — o playwright já não é dependência
+// do package.json. Este módulo só faz sentido instalado à parte
+//   (npm i playwright && npx playwright install chromium)
+// como fallback para quando o Cloudflare serve a variante vazia a um IP
+// marcado. Sem o pacote, isBrowserAvailable() = false e o servidor corre
+// em modo HTTP puro sem erro nenhum.
+//
 // PERFIL PERSISTENTE (browser-profile/ na raiz do projeto): os cookies e o
 // estado de consentimento ficam guardados entre execuções. Isto é essencial
 // para sites com anti-bot:
@@ -19,6 +27,8 @@
 // escrever 2 ficheiros por pesquisa é I/O desnecessário).
 
 import { mkdir, rm, writeFile } from 'fs/promises';
+import { existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import path from 'path';
 
 let context = null; // BrowserContext persistente (BrowserContext direto)
@@ -32,14 +42,79 @@ let context = null; // BrowserContext persistente (BrowserContext direto)
 // alinhados com ela. BROWSER_UA_VERSION permite fixar (ex.: "143").
 let uaConfig = null;
 
+// ── Auto-instalação do Chromium ─────────────────────────────────────────────
+// A cache de browsers (~/.cache/ms-playwright) é PARTILHADA entre projetos e
+// por versões do playwright: se outro projeto instalar a dele (build mais
+// recente) ou a cache for limpa, este projeto procura o build exato que a
+// SUA versão do playwright espera (ex.: chromium-1140) e não o encontra —
+// "browserType.launch: Executable doesn't exist". O ensureBrowserInstalled
+// deteta isso e instala com o CLI do playwright LOCAL (o build certo, portanto).
+// Corre UMA vez por processo; em Docker o browser já vem na imagem → no-op.
+let installPromise = null;
+export function ensureBrowserInstalled() {
+  if (!installPromise) installPromise = runInstallIfNeeded();
+  return installPromise;
+}
+
+async function runInstallIfNeeded() {
+  let chromium;
+  try {
+    chromium = await loadChromium();
+  } catch (err) {
+    if (isModuleMissing(err)) {
+      console.log(
+        '[browser] playwright não instalado — modo HTTP puro ' +
+          '(fallback de browser opcional: npm i playwright && npx playwright install chromium)',
+      );
+    }
+    return; // sem módulo não há nada a instalar; o lançamento reporta o resto
+  }
+  let exe;
+  try {
+    exe = chromium.executablePath();
+  } catch {
+    return; // registo indisponível — o lançamento produz o erro real
+  }
+  if (typeof exe !== 'string' || existsSync(exe)) return; // já instalado
+
+  console.log(
+    '[browser] Chromium em falta — a instalar com o playwright local ' +
+      '(±170 MB, só corre esta vez; em Docker já vem na imagem)...',
+  );
+  const cli = path.join(process.cwd(), 'node_modules', 'playwright', 'cli.js');
+  if (!existsSync(cli)) {
+    console.warn(`[browser] ${cli} não existe — corra manualmente: npx playwright install chromium`);
+    return;
+  }
+  const ok = await new Promise((resolve) => {
+    spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: 'inherit' })
+      .on('close', (code) => resolve(code === 0))
+      .on('error', (err) => {
+        console.warn(`[browser] instalação falhou: ${err.message}`);
+        resolve(false);
+      });
+  });
+  if (ok) {
+    console.log('[browser] Chromium instalado com sucesso.');
+  } else {
+    console.warn('[browser] instalação automática falhou — corra: npx playwright install chromium');
+  }
+}
+
 async function buildUaConfig() {
   if (uaConfig) return uaConfig;
   const chromium = await loadChromium();
-  // Lança só para perguntar a versão (fecha já — o perfil fica intacto)
-  const probe = await chromium.launch({ headless: true });
-  const version = probe.version();
-  await probe.close();
-  const major = process.env.BROWSER_UA_VERSION || version.split('.')[0];
+  let major = process.env.BROWSER_UA_VERSION || '130';
+  try {
+    // Lança só para perguntar a versão (fecha já — o perfil fica intacto).
+    // Se faltar o browser, o erro real aparece no lançamento do perfil,
+    // a seguir — a sonda não deve lançar erro cru nenhum.
+    const probe = await chromium.launch({ headless: true });
+    major = process.env.BROWSER_UA_VERSION || probe.version().split('.')[0];
+    await probe.close();
+  } catch (err) {
+    console.warn(`[browser] sonda de versão falhou: ${String(err?.message ?? err).split('\n')[0]}`);
+  }
 
   const ua = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
   uaConfig = {
@@ -114,10 +189,29 @@ function loadChromium() {
   return chromiumPromise;
 }
 
+// O playwright é OPCIONAL desde nov/2026: a pesquisa do Continente é SSR e
+// todos os adapters correm por HTTP puro. Este módulo (fallback de browser)
+// só é usado quando o pacote está instalado — sem ele, o servidor corre em
+// modo HTTP puro e os adapters reportam apenas o erro HTTP real.
+const isModuleMissing = (err) =>
+  err?.code === 'ERR_MODULE_NOT_FOUND' || /Cannot find module/.test(String(err?.message ?? err));
+
+let browserAvailable; // undefined = ainda não verificado
+export async function isBrowserAvailable() {
+  if (browserAvailable === undefined) {
+    browserAvailable = await loadChromium().then(
+      () => true,
+      (err) => !isModuleMissing(err), // módulo existe mas falhou por outra razão → true
+    );
+  }
+  return browserAvailable;
+}
+
 export async function getContext() {
   if (context) return context;
 
   const chromium = await loadChromium();
+  await ensureBrowserInstalled(); // instala o Chromium se faltar (no-op senão)
   const ua = await buildUaConfig();
   const launchOptions = {
     headless: process.env.BROWSER_HEADED === 'true' ? false : true,
@@ -141,7 +235,10 @@ export async function getContext() {
       // Executável em falta, dependências do sistema, disco cheio… — reportar
       // o erro REAL. A mensagem antiga ("perfil bloqueado") mascarava tudo e
       // tornava estes casos impossíveis de diagnosticar.
-      throw new Error(`Falha ao lançar o browser: ${err.message}`);
+      const installHint = /executable doesn't exist/i.test(err.message ?? '')
+        ? ' — instale com: npx playwright install chromium (ou reinicie o servidor, que o instala sozinho)'
+        : '';
+      throw new Error(`Falha ao lançar o browser: ${err.message}${installHint}`);
     }
     console.warn('[browser] perfil em uso, a limpar trinco e a repetir...');
     try {

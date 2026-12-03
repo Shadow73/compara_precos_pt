@@ -1,15 +1,19 @@
-# Base com dependências de sistema do Playwright
-FROM mcr.microsoft.com/playwright:v1.48.0-jammy
+# O projeto corre 100% HTTP puro — imagem Node leve (±80 MB) basta.
+# (Antes usava mcr.microsoft.com/playwright:v1.48.0-jammy, ±2 GB.)
+FROM node:20-slim
 
 WORKDIR /app
 
 COPY package.json ./
-# "npx playwright install chromium" garante que o browser corresponde à
-# versão EXATA do playwright que o npm instalou — mesmo que o package.json
-# mude no futuro, o build nunca fica com browser em falta.
-RUN npm install && npx playwright install chromium
+RUN npm install
 
 COPY . .
+
+# Fallback OPCIONAL de browser (só se o Cloudflare servir a variante vazia ao
+# Continente): descomente as duas linhas seguintes. A pesquisa do Continente é
+# server-side rendered, pelo que o HTTP puro chega para o uso normal.
+# COPY --from=mcr.microsoft.com/playwright:v1.48.0-jammy /ms-playwright /ms-playwright
+# RUN npm i playwright@1.48.0
 
 ENV PORT=3001
 EXPOSE 3001

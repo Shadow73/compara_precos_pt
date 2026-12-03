@@ -26,35 +26,61 @@ const SEARCH_URLS = [
 
 const HEADERS = {
   'user-agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
-  'accept-language': 'pt-PT,pt;q=0.9',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  'accept-language': 'pt-PT,pt;q=0.9,en;q=0.8',
+  // Client hints coerentes com o UA — um "Chrome/124" sem sec-ch-ua é sinal
+  // de bot para a WAF do auchan.pt (passou a recusar alguns IPs com 404).
+  'sec-ch-ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="24"',
+  'sec-ch-ua-mobile': '?0',
+  'sec-ch-ua-platform': '"Windows"',
+  'sec-fetch-dest': 'document',
+  'sec-fetch-mode': 'navigate',
+  'sec-fetch-site': 'none',
+  'sec-fetch-user': '?1',
+  'upgrade-insecure-requests': '1',
 };
 
 const MAX_RESULTS = 30;
+// Bloqueios transitórios da WAF (403/429 — o 404 é para URLs erradas, não
+// vale a repetição): uma 2.ª tentativa depois de uma pausa costuma passar.
+const RETRYABLE = new Set([403, 429]);
+const RETRY_DELAY_MS = 1500;
 
 export async function searchAuchan(query) {
   let lastError = null;
 
   for (const buildUrl of SEARCH_URLS) {
-    try {
-      const res = await fetch(buildUrl(query), {
-        headers: HEADERS,
-        // Sem isto, uma ligação pendurada bloqueia até ao timeout do adapter
-        signal: AbortSignal.timeout(12000),
-      });
-      if (!res.ok) {
-        lastError = new Error(`HTTP ${res.status}`);
-        continue;
+    const url = buildUrl(query);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
       }
-      const html = await res.text();
-      const offers = parseTiles(html);
-      if (offers.length === 0) {
-        lastError = new Error('Resposta sem produtos (URL de pesquisa mudou?)');
-        continue;
+      try {
+        const res = await fetch(url, {
+          headers: HEADERS,
+          // Sem isto, uma ligação pendurada bloqueia até ao timeout do adapter
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!res.ok) {
+          // URL final (após redirects) no erro — essencial para diagnosticar
+          // bloqueios (ex.: WAF que redireciona para uma página de erro)
+          const where = res.url && res.url !== url ? ` → ${res.url}` : '';
+          lastError = new Error(`HTTP ${res.status}${where} em ${url}`);
+          if (RETRYABLE.has(res.status)) continue; // repetir este URL
+          break; // 404/500/… — provar a variante de URL seguinte
+        }
+        const html = await res.text();
+        const offers = parseTiles(html);
+        if (offers.length === 0) {
+          lastError = new Error(`Resposta sem produtos em ${url}`);
+          break; // 200 sem produtos — provar a variante seguinte
+        }
+        return offers.slice(0, MAX_RESULTS);
+      } catch (err) {
+        lastError = err;
+        break; // erro de rede — probar a variante seguinte
       }
-      return offers.slice(0, MAX_RESULTS);
-    } catch (err) {
-      lastError = err;
     }
   }
 
