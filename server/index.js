@@ -62,7 +62,7 @@ const adapters = [
   { name: 'Pingo Doce', fn: searchPingoDoce },
   { name: 'Auchan', fn: searchAuchan },
   { name: 'Lidl', fn: searchLidl }, // HTTP puro — sem browser (ver adapters/lidl.js)
-  //{ name: 'Intermarché', fn: searchIntermarche }, // HTTP puro — sem browser (ver adapters/intermarche.js)
+//  { name: 'Intermarché', fn: searchIntermarche }, // HTTP puro — sem browser (ver adapters/intermarche.js)
 ].map((a) => ({
   ...a,
   // Browser precisa de muito mais tempo que HTTP; 45s (em vez dos 120s
