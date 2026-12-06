@@ -1,11 +1,13 @@
 // Adapter: Continente (continente.pt) — com duas estratégias
 //
-// 1) HTTP — fetch simples + cheerio. A pesquisa é SERVER-SIDE RENDERED:
-//    o HTML bruto (±2,7 MB) vem com os tiles todos embutidos — é o caminho
-//    por defeito e o único necessário com os headers completos abaixo.
+// 1) HTTP — undici com HTTP/2 + warm-up de cookies + cheerio. A pesquisa é
+//    SERVER-SIDE RENDERED: o HTML bruto (±2,7 MB) vem com os tiles todos
+//    embutidos. O fetch nativo do Node fala HTTP/1.1 sem cookies — para o
+//    Cloudflare isso é um bot (403); a camada h2+cookies replica um Chrome
+//    real (ver "Camada HTTP" abaixo).
 // 2) BROWSER — Playwright com perfil persistente (server/browser.js).
 //    OPCIONAL (o playwright já não é dependência): só para quando o
-//    Cloudflare serve a variante vazia a um IP marcado.
+//    Cloudflare desafia o IP mesmo com a camada 1) completa.
 //    Instalar: npm i playwright && npx playwright install chromium
 //
 // ESTRUTURA REAL (confirmada com debug/ em out/2026):
@@ -20,20 +22,27 @@
 
 import * as cheerio from 'cheerio';
 import { mkdir, writeFile } from 'fs/promises';
+import { readFileSync } from 'fs';
 import path from 'path';
 import { fetchRendered, isBrowserAvailable } from '../browser.js';
 
 const BASE = 'https://www.continente.pt';
 const SEARCH_URL = (q) => `${BASE}/pesquisa/?q=${encodeURIComponent(q)}`;
 
-const HEADERS = {
-  'user-agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+// ── Identidade do "browser" HTTP ──────────────────────────────────────────
+// Um Chrome real fala HTTP/2, leva cookies de sessão (dwac_, __cf_bm…) e
+// navega da homepage para a pesquisa com Referer/sec-fetch-site: same-origin.
+// O UA é sorteado no arranque entre versões recentes do Chrome e acompanha
+// sempre client hints coerentes (um UA sem hints coerentes é sinal de bot).
+// CONTINENTE_UA substitui o UA (útil com cookies manuais — ver seedJar).
+const UA_MAJORS = ['124', '126', '128', '131'];
+const UA_MAJOR = UA_MAJORS[Math.floor(Math.random() * UA_MAJORS.length)];
+
+const BASE_HEADERS = {
+  'user-agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${UA_MAJOR}.0.0.0 Safari/537.36`,
   'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
   'accept-language': 'pt-PT,pt;q=0.9',
-  // Client hints coerentes com o UA acima — sem isto, um UA "Chrome/124"
-  // sozinho é um sinal de bot para o Cloudflare (o site está atrás da CF).
-  'sec-ch-ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="24"',
+  'sec-ch-ua': `"Chromium";v="${UA_MAJOR}", "Google Chrome";v="${UA_MAJOR}", "Not-A.Brand";v="24"`,
   'sec-ch-ua-mobile': '?0',
   'sec-ch-ua-platform': '"Windows"',
   'sec-fetch-dest': 'document',
@@ -92,21 +101,172 @@ export async function searchContinente(query) {
   }
 }
 
+// ─── Camada HTTP: h2 (undici) + cookies + warm-up ───────────────────────────
+// (Espelha a do Intermarché — o racional está documentado lá: HTTP/2 via
+// undici Agent, warm-up de cookies na homepage, escape hatch de cookies
+// manuais. Os testes podem substituir globalThis.fetch — o NATIVE_FETCH
+// capturado no load deteta isso e respeita o stub.)
+
+const NATIVE_FETCH = globalThis.fetch;
+let undici = null;
+let agent = null;
+const undiciReady = import('undici')
+  .then((m) => {
+    undici = m;
+    agent = new m.Agent({ allowH2: true });
+  })
+  .catch(() => {
+    undici = null; // undici não instalado → fetch nativo (h1.1)
+    agent = null;
+  });
+
+async function httpFetch(url, { headers, signal }) {
+  const fetchNow = globalThis.fetch;
+  if (fetchNow !== NATIVE_FETCH) {
+    return fetchNow(url, { headers, signal, redirect: 'follow' });
+  }
+  await undiciReady;
+  if (undici) {
+    try {
+      return await undici.fetch(url, {
+        headers,
+        signal,
+        redirect: 'follow',
+        dispatcher: agent,
+      });
+    } catch (err) {
+      // Timeout é do próprio pedido — não faz sentido repetir em h1.1.
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') throw err;
+      console.log(`[continente] HTTP/2 falhou (${err?.message ?? err}) — HTTP/1.1`);
+    }
+  }
+  return NATIVE_FETCH(url, { headers, signal, redirect: 'follow' });
+}
+
+// Jar de cookies em memória, semeado com cookies manuais do utilizador:
+// escape hatch para bloqueios persistentes do Cloudflare. Copiar os cookies
+// do browser (F12 → Application → Cookies) NO MESMO IP do servidor:
+//   CONTINENTE_COOKIES="cf_clearance=…; __cf_bm=…"  (ou ficheiro
+//   continente-cookies.txt com essa linha). O cf_clearance fica ligado ao
+//   par IP+UA — copie também o User-Agent do browser (about://version)
+//   para CONTINENTE_UA.
+const jar = new Map();
+(function seedJar() {
+  let raw = (process.env.CONTINENTE_COOKIES ?? '').trim();
+  if (!raw) {
+    try {
+      raw = readFileSync('continente-cookies.txt', 'utf8').trim();
+    } catch {
+      // sem ficheiro — segue sem cookies
+    }
+  }
+  if (!raw) return;
+  for (const pair of raw.split(';')) {
+    const i = pair.indexOf('=');
+    if (i > 0) jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+  }
+})();
+const hasUserCookies = jar.size > 0;
+
+function harvestCookies(res) {
+  try {
+    for (const sc of res.headers.getSetCookie?.() ?? []) {
+      const pair = sc.split(';')[0];
+      const i = pair.indexOf('=');
+      if (i > 0) jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+    }
+  } catch {
+    // Response de teste sem getSetCookie — ignora
+  }
+}
+
+function cookieHeader() {
+  return [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function buildHeaders({ referer } = {}) {
+  const h = { ...BASE_HEADERS };
+  if (process.env.CONTINENTE_UA) {
+    h['user-agent'] = process.env.CONTINENTE_UA;
+    // sem a versão exata do Chrome do utilizador, os client hints mentiriam
+    delete h['sec-ch-ua'];
+    delete h['sec-ch-ua-mobile'];
+    delete h['sec-ch-ua-platform'];
+  }
+  if (referer) {
+    // navegação interna (homepage → pesquisa), como num browser real
+    h.referer = referer;
+    h['sec-fetch-site'] = 'same-origin';
+  }
+  const cookie = cookieHeader();
+  if (cookie) h.cookie = cookie;
+  return h;
+}
+
+// Warm-up: a 1.ª visita colhe os cookies da homepage, como um browser faria.
+let warmupPromise = null;
+function ensureWarmup() {
+  if (!warmupPromise) {
+    warmupPromise = (async () => {
+      if (hasUserCookies) return; // cookies manuais → sem warm-up
+      try {
+        const res = await httpFetch(`${BASE}/`, {
+          headers: buildHeaders(),
+          signal: AbortSignal.timeout(8000),
+        });
+        await res.text(); // drena o corpo (devolve a ligação ao pool)
+        harvestCookies(res);
+      } catch {
+        // best-effort: sem cookies também se tenta a pesquisa
+      }
+    })();
+  }
+  // A 1.ª pesquisa espera no máx. 2,5 s pelos cookies (a homepage demora
+  // ±1,8 s); se o warm-up demorar mais, segue sem eles — ele continua em
+  // background e beneficia as pesquisas seguintes.
+  return Promise.race([warmupPromise, new Promise((r) => setTimeout(r, 2500))]);
+}
+
 // ─── Estratégia HTTP ────────────────────────────────────────────────────────
 
+// Veredictos Cloudflare que alternam entre pedidos — vale a pena repetir.
+const RETRYABLE_STATUS = new Set([403, 429, 503]);
+
+function describeBlock(res) {
+  const ray = res.headers.get('cf-ray');
+  const rayTxt = ray ? ` (cf-ray ${ray})` : '';
+  if (res.status === 403) {
+    return (
+      `HTTP 403 — o Cloudflare bloqueou o IP deste servidor${rayTxt}. ` +
+      'Comum em hosts na cloud/VPN: teste de uma rede residencial. ' +
+      'Alternativas: cookies manuais (CONTINENTE_COOKIES, ver .env.example) ' +
+      'ou o fallback de browser (npm i playwright).'
+    );
+  }
+  if (res.status === 429) return 'HTTP 429 — demasiados pedidos; aguarde uns instantes e repita.';
+  return `HTTP ${res.status}`;
+}
+
 async function tryHttp(query) {
-  // A pesquisa é SSR: 200 com tiles embutidos é o normal. Quando o Cloudflare
-  // resolve servir a variante vazia (IP marcado), costuma alternar — uma 2.ª
-  // tentativa logo a seguir traz os produtos na maioria dos casos.
+  await ensureWarmup();
+  // A pesquisa é SSR: 200 com tiles embutidos é o normal. 403/429/503 e a
+  // variante vazia alternam — o retry colhe os cookies da própria resposta
+  // (o 403 traz um __cf_bm novo) e repete com eles.
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, 1200));
     try {
-      const res = await fetch(SEARCH_URL(query), {
-        headers: HEADERS,
+      const res = await httpFetch(SEARCH_URL(query), {
+        // depois do warm-up, a pesquisa é uma navegação interna (referer +
+        // same-origin), como num browser real
+        headers: buildHeaders({ referer: `${BASE}/` }),
         // Sem isto, uma ligação pendurada bloqueia até ao timeout do adapter
         signal: AbortSignal.timeout(8000),
       });
-      if (!res.ok) return { offers: [], error: new Error(`HTTP ${res.status}`) };
+      harvestCookies(res);
+      if (!res.ok) {
+        if (RETRYABLE_STATUS.has(res.status) && attempt === 0) continue;
+        return { offers: [], error: new Error(describeBlock(res)) };
+      }
       const html = await res.text();
       const offers = parseOffers(html);
       if (offers.length > 0) return { offers, error: null };
@@ -114,6 +274,7 @@ async function tryHttp(query) {
       // "Resultados para …"): pesquisa sem correspondência — resposta VÁLIDA
       // com 0 ofertas, não um bloqueio. Páginas de desafio não têm este título.
       if (/<title>[^<]*Resultados para/i.test(html)) return { offers: [], error: null };
+      // 200 sem tiles nem título de resultados: variante vazia — repetir
     } catch (err) {
       return { offers: [], error: err };
     }

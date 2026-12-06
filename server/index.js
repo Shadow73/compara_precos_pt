@@ -25,7 +25,7 @@ import path from 'path';
 import { searchContinente } from './adapters/continente.js';
 import { searchPingoDoce } from './adapters/pingoDoce.js'; // nome real do ficheiro (Linux é case-sensitive)
 import { searchAuchan } from './adapters/auchan.js';
-//import { searchIntermarche } from './adapters/intermarche.js'; // HTTP puro, sem Playwright (ver adapters/intermarche.js)
+import { searchIntermarche } from './adapters/intermarche.js'; // HTTP puro, sem Playwright (ver adapters/intermarche.js)
 import { searchLidl } from './adapters/lidl.js';
 import { searchDemo } from './adapters/demo.js';
 import { closeBrowser, ensureBrowserInstalled } from './browser.js';
@@ -62,7 +62,7 @@ const adapters = [
   { name: 'Pingo Doce', fn: searchPingoDoce },
   { name: 'Auchan', fn: searchAuchan },
   { name: 'Lidl', fn: searchLidl }, // HTTP puro — sem browser (ver adapters/lidl.js)
-//  { name: 'Intermarché', fn: searchIntermarche }, // HTTP puro — sem browser (ver adapters/intermarche.js)
+  { name: 'Intermarché', fn: searchIntermarche }, // HTTP puro — sem browser (ver adapters/intermarche.js)
 ].map((a) => ({
   ...a,
   // Browser precisa de muito mais tempo que HTTP; 45s (em vez dos 120s
