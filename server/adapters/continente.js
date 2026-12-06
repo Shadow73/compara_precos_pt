@@ -24,7 +24,7 @@ import * as cheerio from 'cheerio';
 import { mkdir, writeFile } from 'fs/promises';
 import { readFileSync } from 'fs';
 import path from 'path';
-import { fetchRendered, isBrowserAvailable } from '../browser.js';
+import { fetchRendered, isBrowserAvailable, getBrowserCookies, getBrowserUA } from '../browser.js';
 
 const BASE = 'https://www.continente.pt';
 const SEARCH_URL = (q) => `${BASE}/pesquisa/?q=${encodeURIComponent(q)}`;
@@ -168,6 +168,60 @@ const jar = new Map();
 })();
 const hasUserCookies = jar.size > 0;
 
+// ── Bridge browser → HTTP ────────────────────────────────────────────────
+// Quando o browser (fallback opcional) passa no Cloudflare, o cf_clearance
+// que ele recebe vale para o par IP+UA que ELE usou. Colhemos cookie + UA
+// para o caminho HTTP: as pesquisas seguintes voltam ao HTTP puro (rápido,
+// sem relançar o Chromium) enquanto o cookie durar — tipicamente horas.
+// Persiste em data/continente-bridge.json para sobreviver a reinícios.
+const BRIDGE_FILE = path.resolve(process.cwd(), 'data', 'continente-bridge.json');
+const BRIDGE_MAX_AGE_MS = 12 * 3600 * 1000;
+const BRIDGE_COOKIES = new Set(['cf_clearance', '__cf_bm', '_cfuvid']);
+let pinnedUA = null; // UA do browser que ganhou o cf_clearance
+
+(function loadBridge() {
+  if (hasUserCookies) return; // cookies manuais mandam sobre o bridge
+  try {
+    const b = JSON.parse(readFileSync(BRIDGE_FILE, 'utf8'));
+    if (Date.now() - b.savedAt > BRIDGE_MAX_AGE_MS) return;
+    if (!b.userAgent || !b.cookies) return;
+    pinnedUA = b.userAgent;
+    for (const [k, v] of Object.entries(b.cookies)) jar.set(k, v);
+  } catch {
+    // sem bridge gravado — o normal quando o IP não está bloqueado
+  }
+})();
+
+// Corre depois de uma pesquisa de browser com sucesso (searchWithBrowser):
+// atualiza o jar HTTP com o cf_clearance do browser e grava o bridge.
+async function saveBridgeFromBrowser() {
+  if (hasUserCookies) return; // o utilizador fornece os cookies dele
+  try {
+    const ua = getBrowserUA();
+    const cookies = await getBrowserCookies();
+    const keep = {};
+    for (const c of cookies) {
+      if (BRIDGE_COOKIES.has(c.name)) keep[c.name] = c.value;
+    }
+    if (!ua || Object.keys(keep).length === 0) return;
+    pinnedUA = ua;
+    for (const [k, v] of Object.entries(keep)) jar.set(k, v);
+    // o HTTP acaba de ganhar cookies novos — voltar a tentá-lo em 'auto'
+    httpMissStreak = 0;
+    await mkdir(path.dirname(BRIDGE_FILE), { recursive: true });
+    await writeFile(
+      BRIDGE_FILE,
+      JSON.stringify({ savedAt: Date.now(), userAgent: ua, cookies: keep }),
+      'utf8',
+    );
+    if ('cf_clearance' in keep) {
+      console.log('[continente] bridge browser→HTTP: cf_clearance colhido — próximas pesquisas por HTTP');
+    }
+  } catch {
+    // best-effort: o bridge é otimização, nunca bloqueia a pesquisa
+  }
+}
+
 function harvestCookies(res) {
   try {
     for (const sc of res.headers.getSetCookie?.() ?? []) {
@@ -186,12 +240,20 @@ function cookieHeader() {
 
 function buildHeaders({ referer } = {}) {
   const h = { ...BASE_HEADERS };
-  if (process.env.CONTINENTE_UA) {
-    h['user-agent'] = process.env.CONTINENTE_UA;
-    // sem a versão exata do Chrome do utilizador, os client hints mentiriam
-    delete h['sec-ch-ua'];
-    delete h['sec-ch-ua-mobile'];
-    delete h['sec-ch-ua-platform'];
+  // CONTINENTE_UA (manual) ou o UA do bridge browser→HTTP: o cf_clearance
+  // fica ligado ao par IP+UA — o HTTP tem de apresentar o MESMO UA.
+  const uaOverride = process.env.CONTINENTE_UA || pinnedUA;
+  if (uaOverride) {
+    h['user-agent'] = uaOverride;
+    const m = uaOverride.match(/Chrome\/(\d+)/);
+    if (m) {
+      h['sec-ch-ua'] = `"Chromium";v="${m[1]}", "Google Chrome";v="${m[1]}", "Not-A.Brand";v="24"`;
+    } else {
+      // UA sem versão de Chrome reconhecível — os client hints mentiriam
+      delete h['sec-ch-ua'];
+      delete h['sec-ch-ua-mobile'];
+      delete h['sec-ch-ua-platform'];
+    }
   }
   if (referer) {
     // navegação interna (homepage → pesquisa), como num browser real
@@ -322,6 +384,9 @@ async function searchWithBrowser(query) {
           : 'Reenvie a pesquisa ou ative DEBUG_ARTIFACTS=true para diagnóstico.'),
     );
   }
+  // O browser passou: colher o cf_clearance + UA para o caminho HTTP (ver
+  // bridge acima) — as próximas pesquisas correm por HTTP, sem browser.
+  await saveBridgeFromBrowser();
   return offers.slice(0, MAX_RESULTS);
 }
 

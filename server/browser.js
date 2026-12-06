@@ -207,6 +207,24 @@ export async function isBrowserAvailable() {
   return browserAvailable;
 }
 
+// Bridge browser → HTTP (usado pelo adapter do Continente): depois de uma
+// pesquisa por browser passar o Cloudflare, o cf_clearance que ele recebe é
+// válido para o par IP+UA que o browser usou — exatamente o que o caminho
+// HTTP precisa para deixar de levar 403 sem relançar o browser em cada
+// pesquisa. Estes dois getters expõem essa identidade.
+export function getBrowserUA() {
+  return uaConfig?.userAgent ?? null;
+}
+
+export async function getBrowserCookies(url = 'https://www.continente.pt') {
+  if (!context) return [];
+  try {
+    return await context.cookies(url);
+  } catch {
+    return [];
+  }
+}
+
 export async function getContext() {
   if (context) return context;
 
